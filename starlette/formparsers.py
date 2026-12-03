@@ -7,11 +7,15 @@ from tempfile import SpooledTemporaryFile
 from typing import TYPE_CHECKING
 from urllib.parse import unquote_plus
 
-from starlette.datastructures import FormData, Headers, UploadFile
+import anyio
+
+from starlette.datastructures import FormData, Headers, UploadBudget, UploadFile
 
 if TYPE_CHECKING:
     import python_multipart as multipart
     from python_multipart.multipart import MultipartCallbacks, QuerystringCallbacks, parse_options_header
+
+    from starlette.datastructures import _UploadBudgetSession
 else:
     try:
         try:
@@ -136,6 +140,7 @@ class MultiPartParser:
         max_files: int | float = 1000,
         max_fields: int | float = 1000,
         max_part_size: int = 1024 * 1024,  # 1MB
+        upload_budget: UploadBudget | None = None,
     ) -> None:
         assert multipart is not None, "The `python-multipart` library must be installed to use form parsing."
         self.headers = headers
@@ -153,6 +158,10 @@ class MultiPartParser:
         self._file_parts_to_finish: list[MultipartPart] = []
         self._files_to_close_on_error: list[SpooledTemporaryFile[bytes]] = []
         self.max_part_size = max_part_size
+        self.upload_budget = upload_budget
+        #: All `UploadFile` instances created by this parse, closed on failure.
+        self._upload_files: list[UploadFile] = []
+        self._budget_session: _UploadBudgetSession | None = None
 
     def on_part_begin(self) -> None:
         self._current_part = MultipartPart()
@@ -208,12 +217,16 @@ class MultiPartParser:
             filename = _user_safe_decode(options[b"filename"], self._charset)
             tempfile = SpooledTemporaryFile(max_size=self.spool_max_size)
             self._files_to_close_on_error.append(tempfile)
-            self._current_part.file = UploadFile(
+            upload_file = UploadFile(
                 file=tempfile,  # type: ignore[arg-type]
                 size=0,
                 filename=filename,
                 headers=Headers(raw=self._current_part.item_headers),
+                budget=self.upload_budget,
+                budget_session=self._budget_session,
             )
+            self._upload_files.append(upload_file)
+            self._current_part.file = upload_file
         else:
             self._current_fields += 1
             if self._current_fields > self.max_fields:
@@ -222,6 +235,18 @@ class MultiPartParser:
 
     def on_end(self) -> None:
         pass
+
+    async def _close_files_on_failure(self) -> None:
+        # Best-effort cleanup of every file owned by this parse. Running it in
+        # a shielded scope ensures that cancellation (budget eviction, client
+        # disconnect handling, or task cancellation) still closes the files
+        # and returns their budget quota.
+        with anyio.CancelScope(shield=True):
+            for upload in self._upload_files:
+                try:
+                    await upload.close()
+                except Exception:  # pragma: no cover - cleanup must continue
+                    pass
 
     async def parse(self) -> FormData:
         # Parse the Content-Type header to get the multipart boundary.
@@ -249,28 +274,51 @@ class MultiPartParser:
 
         # Create the parser.
         parser = multipart.MultipartParser(boundary, callbacks)
-        try:
-            # Feed the parser with data from the request.
-            async for chunk in self.stream:
-                parser.write(chunk)
-                # Write file data, it needs to use await with the UploadFile methods
-                # that call the corresponding file methods *in a threadpool*,
-                # otherwise, if they were called directly in the callback methods above
-                # (regular, non-async functions), that would block the event loop in
-                # the main thread.
-                for part, data in self._file_parts_to_write:
-                    assert part.file  # for type checkers
-                    await part.file.write(data)
-                for part in self._file_parts_to_finish:
-                    assert part.file  # for type checkers
-                    await part.file.seek(0)
-                self._file_parts_to_write.clear()
-                self._file_parts_to_finish.clear()
-        except MultiPartException as exc:
-            # Close all the files if there was an error.
-            for file in self._files_to_close_on_error:
-                file.close()
-            raise exc
 
-        parser.finalize()
-        return FormData(self.items)
+        # Register with the shared budget so concurrent parses can coordinate
+        # quota and be evicted when necessary.
+        session = self.upload_budget._register_session() if self.upload_budget is not None else None
+        self._budget_session = session
+        try:
+            with anyio.CancelScope() as cancel_scope:
+                if session is not None:
+                    session.cancel_scope = cancel_scope
+
+                # Feed the parser with data from the request.
+                async for chunk in self.stream:
+                    parser.write(chunk)
+                    # Write file data, it needs to use await with the UploadFile methods
+                    # that call the corresponding file methods *in a threadpool*,
+                    # otherwise, if they were called directly in the callback methods above
+                    # (regular, non-async functions), that would block the event loop in
+                    # the main thread.
+                    for part, data in self._file_parts_to_write:
+                        assert part.file  # for type checkers
+                        await part.file.write(data)
+                    for part in self._file_parts_to_finish:
+                        assert part.file  # for type checkers
+                        await part.file.seek(0)
+                    self._file_parts_to_write.clear()
+                    self._file_parts_to_finish.clear()
+
+            # When the budget evicts this parse it cancels the scope above;
+            # anyio delivers the cancellation inside the scope and swallows it
+            # at the scope boundary. Surface the 413 failure reason instead.
+            if session is not None and session.abort_exc is not None:
+                raise session.abort_exc
+
+            parser.finalize()
+            # The entire multipart parse succeeded: the returned files are
+            # available for reading/seeking/closing, but no longer writable.
+            for upload in self._upload_files:
+                upload._seal()
+            return FormData(self.items)
+        except BaseException:
+            # Parse error, disconnect, cancellation, or budget rejection:
+            # close every file of this form and return its quota. The original
+            # failure reason is preserved by the bare `raise`.
+            await self._close_files_on_failure()
+            raise
+        finally:
+            if session is not None and self.upload_budget is not None:
+                self.upload_budget._unregister_session(session)

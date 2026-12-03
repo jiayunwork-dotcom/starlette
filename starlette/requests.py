@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 import anyio
 
 from starlette._utils import AwaitableOrContextManager, AwaitableOrContextManagerWrapper
-from starlette.datastructures import URL, Address, FormData, Headers, QueryParams, State
+from starlette.datastructures import URL, Address, FormData, Headers, QueryParams, State, UploadBudget
 from starlette.exceptions import HTTPException
 from starlette.formparsers import FormParser, MultiPartException, MultiPartParser
 from starlette.types import Message, Receive, Scope, Send
@@ -207,6 +207,12 @@ class Request(HTTPConnection):
         self._stream_consumed = False
         self._is_disconnected = False
         self._form = None
+        #: The budget the cached multipart form was parsed with (None if unbudgeted).
+        self._form_budget: UploadBudget | None = None
+        #: Number of multipart parses currently in progress on this request.
+        self._form_parse_depth = 0
+        #: Budget of the parse currently in progress (None when unbudgeted).
+        self._form_parse_budget: UploadBudget | None = None
 
     @property
     def method(self) -> str:
@@ -250,21 +256,47 @@ class Request(HTTPConnection):
             self._json = json.loads(body)
         return self._json
 
+    def _content_type(self) -> bytes:
+        assert parse_options_header is not None, "The `python-multipart` library must be installed to use form parsing."
+        content_type, _ = parse_options_header(self.headers.get("Content-Type"))
+        return content_type
+
     async def _get_form(
         self,
         *,
         max_files: int | float = 1000,
         max_fields: int | float = 1000,
         max_part_size: int = 1024 * 1024,
+        upload_budget: UploadBudget | None = None,
     ) -> FormData:
-        if self._form is None:  # pragma: no branch
-            assert parse_options_header is not None, (
-                "The `python-multipart` library must be installed to use form parsing."
-            )
-            content_type_header = self.headers.get("Content-Type")
-            content_type: bytes
-            content_type, _ = parse_options_header(content_type_header)
-            if content_type == b"multipart/form-data":
+        if self._form is not None:
+            # The form has already been parsed. For multipart requests, a
+            # repeated call that explicitly supplies a budget must present the
+            # exact same `UploadBudget` instance; the cached form is then
+            # reused. A repeated call without a budget keeps the legacy caching
+            # behavior, as do non-multipart forms.
+            if (
+                self._content_type() == b"multipart/form-data"
+                and upload_budget is not None
+                and upload_budget is not self._form_budget
+            ):
+                raise ValueError(
+                    "A form has already been parsed for this request with a different "
+                    "UploadBudget instance; pass the same UploadBudget to reuse the form."
+                )
+            return self._form
+
+        content_type = self._content_type()
+        if content_type == b"multipart/form-data":
+            # Re-entrant calls while a multipart parse is in progress are an
+            # error whenever at least one of the calls uses a budget. Plain
+            # unbudgeted concurrent calls keep their historical behavior.
+            if self._form_parse_depth > 0 and (upload_budget is not None or self._form_parse_budget is not None):
+                raise RuntimeError("Form parsing is already in progress for this request.")
+
+            self._form_parse_depth += 1
+            self._form_parse_budget = upload_budget
+            try:
                 try:
                     multipart_parser = MultiPartParser(
                         self.headers,
@@ -272,17 +304,24 @@ class Request(HTTPConnection):
                         max_files=max_files,
                         max_fields=max_fields,
                         max_part_size=max_part_size,
+                        upload_budget=upload_budget,
                     )
                     self._form = await multipart_parser.parse()
                 except MultiPartException as exc:
                     if "app" in self.scope:
                         raise HTTPException(status_code=400, detail=exc.message)
                     raise exc
-            elif content_type == b"application/x-www-form-urlencoded":
-                form_parser = FormParser(self.headers, self.stream())
-                self._form = await form_parser.parse()
-            else:
-                self._form = FormData()
+                self._form_budget = upload_budget
+                return self._form
+            finally:
+                self._form_parse_depth -= 1
+                if self._form_parse_depth == 0:
+                    self._form_parse_budget = None
+        elif content_type == b"application/x-www-form-urlencoded":
+            form_parser = FormParser(self.headers, self.stream())
+            self._form = await form_parser.parse()
+        else:
+            self._form = FormData()
         return self._form
 
     def form(
@@ -291,9 +330,15 @@ class Request(HTTPConnection):
         max_files: int | float = 1000,
         max_fields: int | float = 1000,
         max_part_size: int = 1024 * 1024,
+        upload_budget: UploadBudget | None = None,
     ) -> AwaitableOrContextManager[FormData]:
         return AwaitableOrContextManagerWrapper(
-            self._get_form(max_files=max_files, max_fields=max_fields, max_part_size=max_part_size)
+            self._get_form(
+                max_files=max_files,
+                max_fields=max_fields,
+                max_part_size=max_part_size,
+                upload_budget=upload_budget,
+            )
         )
 
     async def close(self) -> None:

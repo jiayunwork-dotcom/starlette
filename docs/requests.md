@@ -113,7 +113,7 @@ state with `disconnected = await request.is_disconnected()`.
 
 Request files are normally sent as multipart form data (`multipart/form-data`).
 
-Signature: `request.form(max_files=1000, max_fields=1000, max_part_size=1024*1024)`
+Signature: `request.form(max_files=1000, max_fields=1000, max_part_size=1024*1024, upload_budget=None)`
 
 You can configure the number of maximum fields or files with the parameters `max_files` and `max_fields`; and part size using `max_part_size`:
 
@@ -124,6 +124,66 @@ async with request.form(max_files=1000, max_fields=1000, max_part_size=1024*1024
 
 !!! info
     These limits are for security reasons, allowing an unlimited number of fields or files could lead to a denial of service attack by consuming a lot of CPU and memory parsing too many empty fields.
+
+##### Upload budgets
+
+Uploaded file payloads are written to a `SpooledTemporaryFile` (in memory until
+they roll over to disk) and keep occupying staging space until the
+`UploadFile` is closed. To cap the staging payload shared by several requests
+in the same event loop, create a `starlette.datastructures.UploadBudget` and
+pass the same instance as `upload_budget` to `request.form()`:
+
+```python
+from starlette.datastructures import UploadBudget
+
+budget = UploadBudget(max_bytes=10 * 1024 * 1024)  # 10 MiB
+```
+
+`max_bytes` must be a non-negative integer (booleans and other types raise
+`ValueError`). `budget.used_bytes` reports the payload bytes currently charged
+to the budget. Only file payload bytes are counted: form fields and multipart
+framing are excluded, memory and disk spooling draw from the same quota, and
+rolling a spooled file over never counts its bytes twice. New bytes are
+reserved before they are written, so reservations for writes still in progress
+count as occupied.
+
+```python
+async with request.form(upload_budget=budget) as form:
+    upload = form["file"]
+    contents = await upload.read()
+    print(budget.used_bytes)  # bytes held by the still-open upload files
+
+# Exiting the form context closes every file and returns their quota.
+print(budget.used_bytes)  # 0
+```
+
+Quota is returned only after an `UploadFile` has been closed, via
+`UploadFile.close()`, `FormData.close()`, `Request.close()`, or exiting the
+`async with request.form(...)` context. Repeated or interleaved closes refund
+each file exactly once; reading, seeking, and rolling a file over do not
+return quota.
+
+When a new chunk does not fit within the budget, other forms that are still
+being parsed may be failed with `starlette.exceptions.HTTPException(413)`,
+which closes their files and releases their reservations so the requesting
+parse can proceed. Forms whose `FormData` has already been returned to the
+application cannot be evicted to free space. If a parse cannot fit even after
+every other in-progress form has been vacated, that parse itself fails with
+`HTTPException(413)`; on any parse error, disconnect, cancellation, or
+rejection, all of that form's files are closed and the failure reason is
+preserved. Under a `Starlette` application the `413` is rendered as a normal
+error response.
+
+The form is only returned once the whole multipart parse has succeeded; the
+returned `UploadFile` supports `read()`, `seek()`, and `close()`, but calling
+`write()` on it raises `ValueError`.
+
+For a given multipart `Request`, the budget used by the first successful
+`form()` call is fixed: a later call that passes a budget must pass the same
+`UploadBudget` instance (the cached `FormData` is reused), otherwise
+`ValueError` is raised. Calling `form()` again while a budgeted multipart
+parse is still in progress raises `RuntimeError`. Parsing without a budget and
+non-multipart forms behave exactly as before.
 
 When you call `async with request.form() as form` you receive a `starlette.datastructures.FormData` which is an immutable
 multidict, containing both file uploads and text input. File upload items are represented as instances of `starlette.datastructures.UploadFile`.

@@ -12,7 +12,10 @@ from typing import (
 )
 from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit
 
+import anyio
+
 from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException
 from starlette.types import Scope
 
 
@@ -410,6 +413,133 @@ class QueryParams(ImmutableMultiDict[str, str]):
         return f"{class_name}({query_string!r})"
 
 
+class _UploadBudgetSession:
+    """
+    A single multipart form parse that is currently drawing bytes from an
+    `UploadBudget`.
+
+    The session is registered with the budget for the whole duration of the
+    parse, so the budget can identify (and, when necessary, cancel) other
+    in-progress parses that are holding quota.
+    """
+
+    __slots__ = ("id", "charged", "cancel_scope", "abort_exc", "finished")
+
+    def __init__(self, session_id: int) -> None:
+        self.id = session_id
+        #: Bytes successfully reserved by this parse's files so far.
+        self.charged = 0
+        #: Cancel scope owned by the parse, used by the budget to evict it.
+        self.cancel_scope: anyio.CancelScope | None = None
+        #: Set when the budget evicts this parse; the parse re-raises it.
+        self.abort_exc: HTTPException | None = None
+        #: Set once the parse has closed its files and released its quota.
+        self.finished = anyio.Event()
+
+
+class UploadBudget:
+    """
+    A shared byte quota for the staging files of multipart uploads.
+
+    Pass the same instance to ``Request.form(upload_budget=budget)`` for all
+    the requests that should share the quota within one event loop. Only the
+    payload bytes written to the spooled temporary files are counted -- bytes
+    held in memory and bytes rolled over to disk draw from the same quota, and
+    rolling a file over never counts its bytes twice.
+
+    The quota is released again when the `UploadFile` instances are closed
+    (directly, via `FormData.close()`, `Request.close()`, or by exiting the
+    ``async with request.form(...)`` context). Files belonging to a form that
+    has already been returned to the application are never evicted by the
+    budget; only forms that are still being parsed may be failed with
+    ``HTTPException(413)`` to make room.
+    """
+
+    def __init__(self, max_bytes: int) -> None:
+        # `bool` is a subclass of `int`, but `True`/`False` are not valid
+        # limits even though they compare equal to `1`/`0`.
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+            raise ValueError("max_bytes must be a non-negative integer")
+        self.max_bytes = max_bytes
+        self._used_bytes = 0
+        self._lock = anyio.Lock()
+        self._sessions: dict[int, _UploadBudgetSession] = {}
+        self._next_session_id = 0
+
+    @property
+    def used_bytes(self) -> int:
+        """The number of staging payload bytes currently charged to the budget."""
+        return self._used_bytes
+
+    def _register_session(self) -> _UploadBudgetSession:
+        session = _UploadBudgetSession(self._next_session_id)
+        self._next_session_id += 1
+        self._sessions[session.id] = session
+        return session
+
+    def _unregister_session(self, session: _UploadBudgetSession) -> None:
+        self._sessions.pop(session.id, None)
+        session.finished.set()
+
+    async def _reserve(self, session: _UploadBudgetSession, num_bytes: int) -> None:
+        """
+        Charge ``num_bytes`` before they are written.
+
+        If the quota cannot fit the new bytes, other parses still in progress
+        may be evicted (their cancel scope is cancelled and they fail with
+        ``HTTPException(413)``), releasing their reservations. If vacating
+        every other in-progress parse would still not fit this parse's
+        existing bytes plus the new chunk, only the requesting parse is
+        rejected with ``HTTPException(413)``.
+        """
+        if num_bytes <= 0:
+            return
+
+        while True:
+            target: _UploadBudgetSession | None = None
+            async with self._lock:
+                if self._used_bytes + num_bytes <= self.max_bytes:
+                    # Reserve first; the write happens only after this returns.
+                    self._used_bytes += num_bytes
+                    session.charged += num_bytes
+                    return
+
+                others = [candidate for candidate in self._sessions.values() if candidate is not session]
+                # Every other active parse could in principle be vacated,
+                # releasing exactly the bytes it has reserved. Bytes held by
+                # forms that were already returned are not part of any session
+                # and therefore cannot be reclaimed.
+                other_charged = sum(candidate.charged for candidate in others)
+
+                if self._used_bytes - other_charged + num_bytes > self.max_bytes:
+                    # Even after vacating all other parsing forms there is not
+                    # enough room for this form's bytes plus the new chunk:
+                    # reject only the requesting form.
+                    raise HTTPException(status_code=413)
+
+                # The shortage is solvable by vacating the other parses. Take
+                # the oldest one and cancel its parse so it closes its files
+                # and releases its quota. Cancelling an already-evicted session
+                # is harmless.
+                assert others
+                target = others[0]
+                assert target.cancel_scope is not None
+                target.abort_exc = HTTPException(status_code=413)
+                target.cancel_scope.cancel()
+
+            # Wait outside the lock for the evicted parse to close its files
+            # and release its reservation before trying again. The feasibility
+            # check above guarantees there is another session to wait for.
+            assert target is not None
+            await target.finished.wait()
+
+    async def _release(self, num_bytes: int) -> None:
+        if num_bytes <= 0:
+            return
+        async with self._lock:
+            self._used_bytes -= num_bytes
+
+
 class UploadFile:
     """
     An uploaded file included as part of the request data.
@@ -422,6 +552,8 @@ class UploadFile:
         size: int | None = None,
         filename: str | None = None,
         headers: Headers | None = None,
+        budget: UploadBudget | None = None,
+        budget_session: _UploadBudgetSession | None = None,
     ) -> None:
         self.filename = filename
         self.file = file
@@ -431,6 +563,17 @@ class UploadFile:
         # Capture max size from SpooledTemporaryFile if one is provided. This slightly speeds up future checks.
         # Note 0 means unlimited mirroring SpooledTemporaryFile's __init__
         self._max_mem_size = getattr(self.file, "_max_size", 0)
+
+        # Budget accounting. `_budget_charged` is the number of bytes reserved
+        # for this particular file and is refunded exactly once on close.
+        self._budget = budget
+        self._budget_session = budget_session
+        self._budget_charged = 0
+        self._closed = False
+        # Parser-created files become read-only through `write()` once the
+        # whole form has been parsed and returned. Directly constructed
+        # `UploadFile` instances remain writable.
+        self._writable = True
 
     @property
     def content_type(self) -> str | None:
@@ -451,8 +594,23 @@ class UploadFile:
         future_size = self.file.tell() + size_to_add
         return bool(future_size > self._max_mem_size) if self._max_mem_size else False
 
+    def _seal(self) -> None:
+        """Mark the file as no longer writable, after the form parse completed."""
+        self._writable = False
+
     async def write(self, data: bytes) -> None:
+        if not self._writable:
+            raise ValueError("UploadFile.write() is not allowed after the form has been parsed")
+
         new_data_len = len(data)
+
+        if self._budget is not None:
+            # Reserve the new bytes before touching the underlying file. The
+            # reservation (including any in-flight write) counts as occupied.
+            assert self._budget_session is not None
+            await self._budget._reserve(self._budget_session, new_data_len)
+            self._budget_charged += new_data_len
+
         if self.size is not None:
             self.size += new_data_len
 
@@ -473,10 +631,24 @@ class UploadFile:
             await run_in_threadpool(self.file.seek, offset)
 
     async def close(self) -> None:
+        if self._closed:
+            # Repeated or interleaved closes (UploadFile.close,
+            # FormData.close, Request.close, form context exit) refund only
+            # once.
+            return
+        self._closed = True
+
+        # Close the underlying staging file first; only afterwards return the
+        # bytes it occupied to the budget.
         if self._in_memory:
             self.file.close()
         else:
             await run_in_threadpool(self.file.close)
+
+        if self._budget is not None and self._budget_charged:
+            charged = self._budget_charged
+            self._budget_charged = 0
+            await self._budget._release(charged)
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}(filename={self.filename!r}, size={self.size!r}, headers={self.headers!r})"
