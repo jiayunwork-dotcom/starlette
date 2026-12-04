@@ -171,6 +171,7 @@ Takes a different set of arguments to instantiate than the other response types:
 * `media_type` - A string giving the media type. If unset, the filename or path will be used to infer a media type.
 * `filename` - If set, this will be included in the response `Content-Disposition`.
 * `content_disposition_type` - will be included in the response `Content-Disposition`. Can be set to "attachment" (default) or "inline".
+* `consistent_file` - When set to `True`, each request selects exactly one file version by opening the path and `fstat`-ing the open descriptor. All entity headers (`ETag`, `Last-Modified`, `Content-Length`, `Content-Range`, including same-named custom headers), conditional/range decisions and payload reads then use that pinned version. Defaults to `False`, which keeps the historical behavior of stat-ing the path and opening it while streaming.
 
 File responses will include appropriate `Content-Length`, `Last-Modified` and `ETag` headers.
 
@@ -191,6 +192,33 @@ range unit is supported.
 
 If the request includes a `Range` header, and the file exists, the response will be a `206 Partial Content` response
 with the requested range of bytes. If the range is invalid, the response will be a `416 Range Not Satisfiable` response.
+
+#### Consistent file versions for atomic deployments
+
+When static artifacts are published by writing a new file and atomically replacing the previous path (for example with
+`os.replace`), the default `FileResponse` can serve two versions for a single request: it stats the path to build the
+`ETag`, `Last-Modified` and `Content-Length` headers (or uses a `stat_result` passed to the constructor), and only opens
+the path when streaming the body — by which time the path may already name the new release. This can produce response
+headers from the old version followed by content from the new one.
+
+Pass `consistent_file=True` to fix this. The response opens the file once, `fstat`s the open descriptor, and selects
+that regular file as the single version for the request. The entity headers and the `If-Range` / single-range /
+multi-range handling are all derived from this selected version and the actual response (same-named custom headers are
+overridden as well). The open descriptor pins the inode, so replacing the path while the response is in flight does
+not affect the current response; later requests read the new file. GET responses are still streamed in chunks and never
+hold the whole file in memory, and the replaceable path is never handed to `http.response.pathsend`. The descriptor is
+closed after a normal finish, a send/read failure or cancellation; `HEAD` and `304` responses never read or send the
+file payload.
+
+```python
+from starlette.responses import FileResponse
+
+response = FileResponse("static/app.js", consistent_file=True)
+```
+
+If the file has already disappeared before the version is selected, calling `FileResponse` directly raises
+`RuntimeError` (the same "does not exist" / "is not a file" errors as the default mode). When `StaticFiles` provides the
+response, the same situation results in a `404` response.
 
 ## Third party responses
 

@@ -9,6 +9,7 @@ import stat
 import sys
 import warnings
 from collections.abc import AsyncIterable, Awaitable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from email.utils import format_datetime, formatdate
 from functools import partial
@@ -294,6 +295,53 @@ class RangeNotSatisfiable(Exception):
 _RANGE_PATTERN = re.compile(r"(\d*)-(\d*)")
 
 
+# Header names that describe the selected file version and the actual response.
+# In `consistent_file=True` mode they are always derived from the file handle
+# opened for the request, never from a path stat or a caller-supplied
+# `stat_result` / custom header with the same name.
+_ENTITY_HEADER_KEYS = (
+    b"content-length",
+    b"last-modified",
+    b"etag",
+    b"content-range",
+)
+
+
+def _stat_headers(stat_result: os.stat_result) -> dict[str, str]:
+    content_length = str(stat_result.st_size)
+    last_modified = formatdate(stat_result.st_mtime, usegmt=True)
+    etag_base = str(stat_result.st_mtime) + "-" + str(stat_result.st_size)
+    etag = f'"{hashlib.md5(etag_base.encode(), usedforsecurity=False).hexdigest()}"'
+    return {
+        "content-length": content_length,
+        "last-modified": last_modified,
+        "etag": etag,
+    }
+
+
+@dataclass
+class _SelectedFile:
+    """
+    The single, pinned file version selected for one response.
+
+    The open file descriptor keeps the (possibly already atomically replaced)
+    inode alive for the duration of the response. The per-request headers and
+    the read position live on this object, so concurrent calls on the same
+    `FileResponse` instance never share ranges, headers or read positions.
+    """
+
+    file: anyio.AsyncFile[bytes]
+    stat_result: os.stat_result
+    headers: MutableHeaders
+
+    @property
+    def raw_headers(self) -> list[tuple[bytes, bytes]]:
+        return self.headers.raw
+
+    async def aclose(self) -> None:
+        await self.file.aclose()
+
+
 class FileResponse(Response):
     chunk_size = 64 * 1024
 
@@ -308,10 +356,17 @@ class FileResponse(Response):
         stat_result: os.stat_result | None = None,
         method: str | None = None,
         content_disposition_type: str = "attachment",
+        consistent_file: bool = False,
     ) -> None:
         self.path = path
         self.status_code = status_code
         self.filename = filename
+        self.consistent_file = consistent_file
+        # Set by `StaticFiles` when it has already selected and pinned the
+        # version (so its conditional check can use the selected headers).
+        # Direct callers leave this as `None` and each `__call__` selects its
+        # own version, which keeps concurrent calls on one instance isolated.
+        self._pinned_selection: _SelectedFile | None = None
         if method is not None:
             warnings.warn(
                 "The 'method' parameter is not used, and it will be removed.",
@@ -335,16 +390,55 @@ class FileResponse(Response):
             self.set_stat_headers(stat_result)
 
     def set_stat_headers(self, stat_result: os.stat_result) -> None:
-        content_length = str(stat_result.st_size)
-        last_modified = formatdate(stat_result.st_mtime, usegmt=True)
-        etag_base = str(stat_result.st_mtime) + "-" + str(stat_result.st_size)
-        etag = f'"{hashlib.md5(etag_base.encode(), usedforsecurity=False).hexdigest()}"'
+        for key, value in _stat_headers(stat_result).items():
+            self.headers.setdefault(key, value)
 
-        self.headers.setdefault("content-length", content_length)
-        self.headers.setdefault("last-modified", last_modified)
-        self.headers.setdefault("etag", etag)
+    async def _select_version(self) -> _SelectedFile:
+        """
+        Select exactly one regular file version for the current response.
+
+        The file is opened and its open descriptor is fstat-ed. This is the
+        only point at which the version served by this response is chosen:
+        stat-ing `self.path` (or trusting a `stat_result` passed to the
+        constructor) cannot pin the inode, so an atomic replace happening in
+        the gap would otherwise mix two releases.
+
+        The returned selection owns the open handle; the caller must close it
+        once the response (including failure or cancellation) is done.
+        """
+        try:
+            file = await anyio.open_file(self.path, mode="rb")
+        except FileNotFoundError:
+            raise RuntimeError(f"File at path {self.path} does not exist.") from None
+        except IsADirectoryError:
+            raise RuntimeError(f"File at path {self.path} is not a file.") from None
+
+        try:
+            stat_result = await anyio.to_thread.run_sync(os.fstat, file.wrapped.fileno())
+        except BaseException:
+            await file.aclose()
+            raise
+
+        if not stat.S_ISREG(stat_result.st_mode):
+            await file.aclose()
+            raise RuntimeError(f"File at path {self.path} is not a file.")
+
+        # Build per-request headers from the configured ones, but replace the
+        # entity headers with values computed from the selected version. This
+        # also overrides same-named custom headers and any constructor
+        # `stat_result`, so headers can never describe another release.
+        raw_headers = [(key, value) for key, value in self.raw_headers if key not in _ENTITY_HEADER_KEYS]
+        headers = MutableHeaders(raw=raw_headers)
+        for key, value in _stat_headers(stat_result).items():
+            headers[key] = value
+
+        return _SelectedFile(file=file, stat_result=stat_result, headers=headers)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if self.consistent_file:
+            await self._consistent_file_response(scope, receive, send)
+            return
+
         send_header_only: bool = scope["method"].upper() == "HEAD"
         send_pathsend: bool = "http.response.pathsend" in scope.get("extensions", {})
 
@@ -384,6 +478,136 @@ class FileResponse(Response):
 
         if self.background is not None:
             await self.background()
+
+    async def _consistent_file_response(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """
+        Serve one request from a single pinned file version.
+
+        Unlike the legacy path, selection (open + fstat) happens before any
+        conditional/range decision or header send, and the same open handle is
+        used for every payload read. No `http.response.pathsend` is emitted,
+        because the path itself may already point at a newer release.
+        """
+        send_header_only: bool = scope["method"].upper() == "HEAD"
+
+        request_headers = Headers(scope=scope)
+        http_range = request_headers.get("range")
+        http_if_range = request_headers.get("if-range")
+
+        pinned_selection = self._pinned_selection
+        self._pinned_selection = None
+        selection = pinned_selection if pinned_selection is not None else await self._select_version()
+
+        try:
+            if http_range is None or (
+                http_if_range is not None and not self._if_range_matches(selection.headers, http_if_range)
+            ):
+                await self._handle_consistent_simple(send, selection, send_header_only)
+            else:
+                try:
+                    ranges = self._parse_range_header(http_range, selection.stat_result.st_size)
+                except MalformedRangeHeader as exc:
+                    await PlainTextResponse(exc.content, status_code=400)(scope, receive, send)
+                    return
+                except RangeNotSatisfiable as exc:
+                    response = PlainTextResponse(status_code=416, headers={"Content-Range": f"*/{exc.max_size}"})
+                    await response(scope, receive, send)
+                    return
+
+                if len(ranges) == 1:
+                    start, end = ranges[0]
+                    await self._handle_consistent_single_range(send, selection, start, end, send_header_only)
+                else:
+                    await self._handle_consistent_multiple_ranges(send, selection, ranges, send_header_only)
+        finally:
+            # Release the pinned descriptor on normal completion, send/read
+            # failure and cancellation. Shield the close itself so a
+            # cancellation delivered to the response cannot abort cleanup
+            # before the descriptor is closed.
+            with anyio.CancelScope(shield=True):
+                await selection.aclose()
+
+        if self.background is not None:
+            await self.background()
+
+    async def _handle_consistent_simple(self, send: Send, selection: _SelectedFile, send_header_only: bool) -> None:
+        await send({"type": "http.response.start", "status": self.status_code, "headers": selection.raw_headers})
+        if send_header_only:
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return
+
+        more_body = True
+        while more_body:
+            chunk = await selection.file.read(self.chunk_size)
+            more_body = len(chunk) == self.chunk_size
+            await send({"type": "http.response.body", "body": chunk, "more_body": more_body})
+
+    async def _handle_consistent_single_range(
+        self,
+        send: Send,
+        selection: _SelectedFile,
+        start: int,
+        end: int,
+        send_header_only: bool,
+    ) -> None:
+        headers = selection.headers
+        headers["content-range"] = f"bytes {start}-{end - 1}/{selection.stat_result.st_size}"
+        headers["content-length"] = str(end - start)
+        await send({"type": "http.response.start", "status": 206, "headers": selection.raw_headers})
+        if send_header_only:
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return
+
+        await selection.file.seek(start)
+        more_body = True
+        while more_body:
+            chunk = await selection.file.read(min(self.chunk_size, end - start))
+            start += len(chunk)
+            more_body = len(chunk) == self.chunk_size and start < end
+            await send({"type": "http.response.body", "body": chunk, "more_body": more_body})
+
+    async def _handle_consistent_multiple_ranges(
+        self,
+        send: Send,
+        selection: _SelectedFile,
+        ranges: list[tuple[int, int]],
+        send_header_only: bool,
+    ) -> None:
+        # In firefox and chrome, they use boundary with 95-96 bits entropy (that's roughly 13 bytes).
+        boundary = token_hex(13)
+        content_length, header_generator = self.generate_multipart(
+            ranges, boundary, selection.stat_result.st_size, selection.headers["content-type"]
+        )
+        selection.headers["content-range"] = f"multipart/byteranges; boundary={boundary}"
+        selection.headers["content-length"] = str(content_length)
+        await send({"type": "http.response.start", "status": 206, "headers": selection.raw_headers})
+        if send_header_only:
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return
+
+        file = selection.file
+        for start, end in ranges:
+            await send({"type": "http.response.body", "body": header_generator(start, end), "more_body": True})
+            await file.seek(start)
+            while start < end:
+                chunk = await file.read(min(self.chunk_size, end - start))
+                start += len(chunk)
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
+            await send({"type": "http.response.body", "body": b"\n", "more_body": True})
+        await send(
+            {
+                "type": "http.response.body",
+                "body": f"\n--{boundary}--\n".encode("latin-1"),
+                "more_body": False,
+            }
+        )
+
+    @staticmethod
+    def _if_range_matches(headers: Headers, http_if_range: str) -> bool:
+        return http_if_range == headers["last-modified"] or http_if_range == headers["etag"]
+
+    def _should_use_range(self, http_if_range: str) -> bool:
+        return self._if_range_matches(self.headers, http_if_range)
 
     async def _handle_simple(self, send: Send, send_header_only: bool, send_pathsend: bool) -> None:
         await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
@@ -451,9 +675,6 @@ class FileResponse(Response):
                         "more_body": False,
                     }
                 )
-
-    def _should_use_range(self, http_if_range: str) -> bool:
-        return http_if_range == self.headers["last-modified"] or http_if_range == self.headers["etag"]
 
     @staticmethod
     def _parse_range_header(http_range: str, file_size: int) -> list[tuple[int, int]]:

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import os
 import sys
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
+from email.utils import formatdate
 from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any
@@ -851,3 +854,488 @@ async def test_file_response_multi_small_chunk_size(readme_file: Path) -> None:
         b"\n",
         f"\n--{boundary}--\n".encode(),
     ]
+
+
+# ---------------------------------------------------------------------------
+# FileResponse(consistent_file=True)
+#
+# When enabled, each request selects exactly one file version by opening the
+# path and fstat-ing the open descriptor. The pinned handle backs every header
+# and payload read of that response, so an atomic replace (rename) of the path
+# while the response is in flight cannot mix two releases.
+# ---------------------------------------------------------------------------
+
+
+def _stat_etag(path: Path) -> str:
+    stat_result = path.stat()
+    etag_base = str(stat_result.st_mtime) + "-" + str(stat_result.st_size)
+    return f'"{hashlib.md5(etag_base.encode(), usedforsecurity=False).hexdigest()}"'
+
+
+def _open_file_descriptors(path: Path) -> list[str]:
+    """Return the descriptors of this process whose /proc target is `path`."""
+    descriptors: list[str] = []
+    fd_directory = f"/proc/{os.getpid()}/fd"
+    for fd in os.listdir(fd_directory):
+        try:
+            target = os.readlink(os.path.join(fd_directory, fd))
+        except OSError:
+            continue
+        if target == str(path):
+            descriptors.append(fd)
+    return descriptors
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Uses /proc/self/fd")
+def test_open_file_descriptors_reports_open_file(tmp_path: Path) -> None:
+    path = tmp_path / "open.bin"
+    path.write_bytes(b"x")
+    with open(path, "rb") as file:
+        descriptors = _open_file_descriptors(path)
+        assert str(file.fileno()) in descriptors
+    assert _open_file_descriptors(path) == []
+
+
+def test_file_response_consistent_file_defaults_to_disabled(tmp_path: Path) -> None:
+    path = tmp_path / "xyz"
+    path.write_bytes(b"content")
+    response = FileResponse(path)
+    assert response.consistent_file is False
+
+
+def test_file_response_consistent_file_serves_selected_version(
+    tmp_path: Path, test_client_factory: TestClientFactory
+) -> None:
+    path = tmp_path / "xyz"
+    content = b"<file content>" * 1000
+    path.write_bytes(content)
+
+    app = FileResponse(path=path, filename="example.txt", consistent_file=True)
+    client = test_client_factory(app)
+    response = client.get("/")
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.content == content
+    stat_result = path.stat()
+    assert response.headers["content-type"] == "text/plain; charset=utf-8"
+    assert response.headers["content-disposition"] == 'attachment; filename="example.txt"'
+    assert response.headers["accept-ranges"] == "bytes"
+    assert response.headers["content-length"] == str(stat_result.st_size)
+    assert response.headers["last-modified"] == formatdate(stat_result.st_mtime, usegmt=True)
+    assert response.headers["etag"] == _stat_etag(path)
+
+
+def test_file_response_consistent_file_head(tmp_path: Path, test_client_factory: TestClientFactory) -> None:
+    path = tmp_path / "xyz"
+    path.write_bytes(b"<file content>" * 100)
+
+    app = FileResponse(path=path, consistent_file=True)
+    client = test_client_factory(app)
+    response = client.head("/")
+
+    assert response.status_code == 200
+    assert response.content == b""
+    assert response.headers["content-length"] == str(path.stat().st_size)
+    assert response.headers["etag"] == _stat_etag(path)
+
+
+def test_file_response_consistent_file_single_range(tmp_path: Path, test_client_factory: TestClientFactory) -> None:
+    content = b"file content"
+    path = tmp_path / "hello.txt"
+    path.write_bytes(content)
+
+    app = FileResponse(path=path, consistent_file=True)
+    client = test_client_factory(app)
+    response = client.get("/", headers={"Range": "bytes=0-4"})
+
+    assert response.status_code == status.HTTP_206_PARTIAL_CONTENT
+    assert response.content == content[:5]
+    assert response.headers["content-length"] == "5"
+    assert response.headers["content-range"] == f"bytes 0-4/{len(content)}"
+    assert response.headers["etag"] == _stat_etag(path)
+
+
+def test_file_response_consistent_file_multi_range(tmp_path: Path, test_client_factory: TestClientFactory) -> None:
+    content = bytes(range(256)) * 100
+    path = tmp_path / "binary.bin"
+    path.write_bytes(content)
+
+    app = FileResponse(path=path, consistent_file=True)
+    client = test_client_factory(app)
+    response = client.get("/", headers={"Range": "bytes=0-99, 200-299"})
+
+    assert response.status_code == status.HTTP_206_PARTIAL_CONTENT
+    assert response.headers["content-range"].startswith("multipart/byteranges; boundary=")
+    boundary = response.headers["content-range"].split("boundary=")[1]
+    assert f"Content-Range: bytes 0-99/{len(content)}" in response.text
+    assert f"Content-Range: bytes 200-299/{len(content)}" in response.text
+    assert content[0:100] in response.content
+    assert content[200:300] in response.content
+    assert f"--{boundary}--" in response.text
+
+
+def test_file_response_consistent_file_range_head(tmp_path: Path, test_client_factory: TestClientFactory) -> None:
+    path = tmp_path / "hello.txt"
+    path.write_bytes(b"file content")
+
+    app = FileResponse(path=path, consistent_file=True)
+    client = test_client_factory(app)
+    response = client.head("/", headers={"Range": "bytes=1-4"})
+
+    assert response.status_code == 206
+    assert response.content == b""
+    assert response.headers["content-length"] == "4"
+    assert response.headers["content-range"] == "bytes 1-4/12"
+
+
+def test_file_response_consistent_file_416(tmp_path: Path, test_client_factory: TestClientFactory) -> None:
+    path = tmp_path / "hello.txt"
+    path.write_bytes(b"file content")
+
+    app = FileResponse(path=path, consistent_file=True)
+    client = test_client_factory(app)
+    response = client.get("/", headers={"Range": "bytes=100-"})
+
+    assert response.status_code == 416
+    assert response.headers["Content-Range"] == "*/12"
+
+
+def test_file_response_consistent_file_malformed_range_returns_400(
+    tmp_path: Path, test_client_factory: TestClientFactory
+) -> None:
+    path = tmp_path / "hello.txt"
+    path.write_bytes(b"file content")
+
+    app = FileResponse(path=path, consistent_file=True)
+    client = test_client_factory(app)
+    response = client.get("/", headers={"Range": "bytes: 0-1000"})
+
+    assert response.status_code == 400
+
+
+def test_file_response_consistent_file_multi_range_head(tmp_path: Path, test_client_factory: TestClientFactory) -> None:
+    path = tmp_path / "binary.bin"
+    path.write_bytes(bytes(range(256)) * 100)
+
+    app = FileResponse(path=path, consistent_file=True)
+    client = test_client_factory(app)
+    response = client.head("/", headers={"Range": "bytes=0-10, 20-30"})
+
+    assert response.status_code == 206
+    assert response.content == b""
+    assert response.headers["content-range"].startswith("multipart/byteranges; boundary=")
+    assert int(response.headers["content-length"]) > 0
+
+
+def test_file_response_consistent_file_runs_background_task(
+    tmp_path: Path, test_client_factory: TestClientFactory
+) -> None:
+    path = tmp_path / "xyz"
+    path.write_bytes(b"<file content>")
+
+    background_ran = False
+
+    async def background_task() -> None:
+        nonlocal background_ran
+        background_ran = True
+
+    app = FileResponse(path=path, consistent_file=True, background=BackgroundTask(background_task))
+    client = test_client_factory(app)
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert response.content == b"<file content>"
+    assert background_ran is True
+
+
+def test_file_response_consistent_file_if_range_matches_selected_version(
+    tmp_path: Path, test_client_factory: TestClientFactory
+) -> None:
+    path = tmp_path / "hello.txt"
+    path.write_bytes(b"file content")
+    real_etag = _stat_etag(path)
+
+    # A stale `stat_result` and same-named custom headers describe another
+    # release; consistent mode must ignore all of them.
+    other = tmp_path / "other.txt"
+    other.write_bytes(b"a completely different file")
+    stale_stat_result = other.stat()
+
+    app = FileResponse(
+        path,
+        headers={
+            "etag": '"stale-etag"',
+            "last-modified": "Wed, 01 Jan 2020 00:00:00 GMT",
+            "content-length": "999",
+        },
+        stat_result=stale_stat_result,
+        consistent_file=True,
+    )
+    client = test_client_factory(app)
+
+    # If-Range citing the stale custom etag does not match the selected version,
+    # so the range is ignored and the full selected file is returned.
+    response = client.get("/", headers={"Range": "bytes=0-4", "If-Range": '"stale-etag"'})
+    assert response.status_code == 200
+    assert response.content == b"file content"
+    assert response.headers["etag"] == real_etag
+    assert response.headers["last-modified"] == formatdate(path.stat().st_mtime, usegmt=True)
+    assert response.headers["content-length"] == "12"
+
+    # If-Range citing the selected etag selects the partial response.
+    response = client.get("/", headers={"Range": "bytes=0-4", "If-Range": real_etag})
+    assert response.status_code == 206
+    assert response.content == b"file "
+    assert response.headers["content-length"] == "5"
+    assert response.headers["content-range"] == "bytes 0-4/12"
+
+
+def test_file_response_consistent_file_missing_raises_runtime_error(
+    tmp_path: Path, test_client_factory: TestClientFactory
+) -> None:
+    app = FileResponse(tmp_path / "404.txt", consistent_file=True)
+    client = test_client_factory(app)
+    with pytest.raises(RuntimeError, match="does not exist"):
+        client.get("/")
+
+
+def test_file_response_consistent_file_directory_raises_runtime_error(
+    tmp_path: Path, test_client_factory: TestClientFactory
+) -> None:
+    app = FileResponse(path=tmp_path, consistent_file=True)
+    client = test_client_factory(app)
+    with pytest.raises(RuntimeError, match="is not a file"):
+        client.get("/")
+
+
+@pytest.mark.anyio
+async def test_file_response_consistent_file_fstat_non_regular_rejects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "f.txt"
+    path.write_bytes(b"x")
+    directory_stat_result = tmp_path.stat()
+    monkeypatch.setattr(os, "fstat", lambda fd: directory_stat_result)
+
+    app = FileResponse(path=path, consistent_file=True)
+
+    async def receive() -> Message:  # type: ignore[empty-body]
+        ...  # pragma: no cover
+
+    async def send(message: Message) -> None:  # pragma: no cover
+        raise AssertionError("response must not start for a non-regular selected file")
+
+    scope: Scope = {"type": "http", "method": "GET", "headers": []}
+    with pytest.raises(RuntimeError, match="is not a file"):
+        await app(scope, receive, send)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Uses /proc/self/fd")
+@pytest.mark.anyio
+async def test_file_response_consistent_file_fstat_failure_closes_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "f.txt"
+    path.write_bytes(b"x")
+
+    def failing_fstat(fd: int) -> os.stat_result:
+        raise OSError("fstat failed")
+
+    monkeypatch.setattr(os, "fstat", failing_fstat)
+
+    app = FileResponse(path=path, consistent_file=True)
+
+    async def receive() -> Message:  # type: ignore[empty-body]
+        ...  # pragma: no cover
+
+    async def send(message: Message) -> None:  # pragma: no cover
+        raise AssertionError("response must not start when selection fails")
+
+    scope: Scope = {"type": "http", "method": "GET", "headers": []}
+    with pytest.raises(OSError, match="fstat failed"):
+        await app(scope, receive, send)
+
+    assert _open_file_descriptors(path) == []
+
+
+@pytest.mark.anyio
+async def test_file_response_consistent_file_atomic_replace_pins_version(tmp_path: Path) -> None:
+    old_path = tmp_path / "app.txt"
+    new_path = tmp_path / "app.txt.new"
+    old_content = b"OLD-VERSION-" + b"o" * 100_000
+    new_content = b"NEW-VERSION-" + b"n" * 100_000
+    old_path.write_bytes(old_content)
+    new_path.write_bytes(new_content)
+    old_etag = _stat_etag(old_path)
+
+    response = FileResponse(old_path, consistent_file=True)
+    response.chunk_size = 4096
+
+    replaced = False
+    messages: list[Message] = []
+
+    async def receive() -> Message:  # type: ignore[empty-body]
+        ...  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        nonlocal replaced
+        if message["type"] == "http.response.start" and not replaced:
+            replaced = True
+            # The publisher atomically publishes the new release right after
+            # the old-version response headers have been produced.
+            os.replace(new_path, old_path)
+        messages.append(message)
+
+    scope: Scope = {"type": "http", "method": "GET", "headers": [], "path": "/app.txt"}
+    await response(scope, receive, send)
+
+    assert replaced is True
+    start_headers = Headers(raw=messages[0]["headers"])
+    assert messages[0]["status"] == 200
+    assert start_headers["content-length"] == str(len(old_content))
+    assert start_headers["etag"] == old_etag
+    assert "last-modified" in start_headers
+    assert not any(message["type"] == "http.response.pathsend" for message in messages)
+    body = b"".join(message.get("body", b"") for message in messages if message["type"] == "http.response.body")
+    assert body == old_content
+
+    # The path now names the new release; a later request on the same instance
+    # selects and serves the new version.
+    messages.clear()
+    await response(scope, receive, send)
+    start_headers = Headers(raw=messages[0]["headers"])
+    body = b"".join(message.get("body", b"") for message in messages if message["type"] == "http.response.body")
+    assert messages[0]["status"] == 200
+    assert start_headers["content-length"] == str(len(new_content))
+    assert start_headers["etag"] == _stat_etag(old_path)
+    assert body == new_content
+
+
+@pytest.mark.anyio
+async def test_file_response_consistent_file_concurrent_calls_are_isolated(tmp_path: Path) -> None:
+    content = bytes((i * 13 + 5) % 256 for i in range(300_000))
+    path = tmp_path / "big.bin"
+    path.write_bytes(content)
+
+    response = FileResponse(path, consistent_file=True)
+    response.chunk_size = 4096
+
+    async def call(range_header: str) -> tuple[str, Headers, bytes]:
+        messages: list[Message] = []
+
+        async def receive() -> Message:  # type: ignore[empty-body]
+            ...  # pragma: no cover
+
+        async def send(message: Message) -> None:
+            messages.append(message)
+
+        scope: Scope = {
+            "type": "http",
+            "method": "GET",
+            "headers": [(b"range", range_header.encode("latin-1"))],
+        }
+        await response(scope, receive, send)
+        headers = Headers(raw=messages[0]["headers"])
+        body = b"".join(message.get("body", b"") for message in messages if message["type"] == "http.response.body")
+        return headers["content-range"], headers, body
+
+    cases = [
+        ("bytes=0-999", f"bytes 0-999/{len(content)}", content[0:1000]),
+        ("bytes=100000-105000", f"bytes 100000-105000/{len(content)}", content[100000:105001]),
+        ("bytes=5000-5099", f"bytes 5000-5099/{len(content)}", content[5000:5100]),
+    ]
+    results: list[tuple[str, Headers, bytes]] = []
+
+    async def run_case(range_header: str) -> None:
+        results.append(await call(range_header))
+
+    async with anyio.create_task_group() as task_group:
+        for range_header, _, _ in cases:
+            task_group.start_soon(run_case, range_header)
+
+    assert len(results) == len(cases)
+    by_range = {content_range: (headers, body) for content_range, headers, body in results}
+    for _, expected_range, expected_body in cases:
+        headers, body = by_range[expected_range]
+        assert body == expected_body
+        assert headers["content-range"] == expected_range
+
+    # The shared instance itself must not carry per-request range state.
+    assert response.headers.get("content-range") is None
+    assert response.headers.get("content-length") is None
+
+
+@pytest.mark.anyio
+async def test_file_response_consistent_file_never_emits_pathsend(tmp_path: Path) -> None:
+    path = tmp_path / "xyz"
+    content = b"<file content>" * 1000
+    path.write_bytes(content)
+
+    app = FileResponse(path=path, filename="example.png", consistent_file=True)
+    message_types: list[str] = []
+    chunks: list[bytes] = []
+
+    async def receive() -> Message:  # type: ignore[empty-body]
+        ...  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        message_types.append(message["type"])
+        if message["type"] == "http.response.body":
+            chunks.append(message.get("body", b""))
+
+    scope: Scope = {
+        "type": "http",
+        "method": "get",
+        "headers": [],
+        "extensions": {"http.response.pathsend": {}},
+    }
+    await app(scope, receive, send)
+
+    assert "http.response.pathsend" not in message_types
+    assert b"".join(chunks) == content
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Uses /proc/self/fd")
+@pytest.mark.anyio
+async def test_file_response_consistent_file_closes_handle_on_send_failure(tmp_path: Path) -> None:
+    path = tmp_path / "big.bin"
+    path.write_bytes(b"z" * 200_000)
+    response = FileResponse(path, consistent_file=True)
+    response.chunk_size = 4096
+
+    async def receive() -> Message:  # type: ignore[empty-body]
+        ...  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body" and message.get("body"):
+            raise OSError("simulated send failure")
+
+    scope: Scope = {"type": "http", "method": "GET", "headers": []}
+    with pytest.raises(OSError, match="simulated send failure"):
+        await response(scope, receive, send)
+
+    assert _open_file_descriptors(path) == []
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Uses /proc/self/fd")
+@pytest.mark.anyio
+async def test_file_response_consistent_file_closes_handle_on_cancellation(tmp_path: Path) -> None:
+    path = tmp_path / "big.bin"
+    path.write_bytes(b"z" * 5_000_000)
+    response = FileResponse(path, consistent_file=True)
+    response.chunk_size = 4096
+
+    async def receive() -> Message:  # type: ignore[empty-body]
+        ...  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body" and message.get("body"):
+            # Keep the response open until the cancellation fires.
+            await anyio.sleep_forever()
+
+    scope: Scope = {"type": "http", "method": "GET", "headers": []}
+    with anyio.move_on_after(0.2) as cancel_scope:
+        await response(scope, receive, send)
+
+    assert cancel_scope.cancel_called is True
+    assert _open_file_descriptors(path) == []

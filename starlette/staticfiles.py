@@ -45,6 +45,7 @@ class StaticFiles:
         html: bool = False,
         check_dir: bool = True,
         follow_symlink: bool = False,
+        consistent_file: bool = False,
     ) -> None:
         self.directory = directory
         self.packages = packages
@@ -52,6 +53,7 @@ class StaticFiles:
         self.html = html
         self.config_checked = False
         self.follow_symlink = follow_symlink
+        self.consistent_file = consistent_file
         if check_dir and directory is not None and not os.path.isdir(directory):
             raise RuntimeError(f"Directory '{directory}' does not exist")
 
@@ -126,6 +128,8 @@ class StaticFiles:
 
         if stat_result and stat.S_ISREG(stat_result.st_mode):
             # We have a static file to serve.
+            if self.consistent_file:
+                return await self.consistent_file_response(full_path, scope)
             return self.file_response(full_path, stat_result, scope)
 
         elif stat_result and stat.S_ISDIR(stat_result.st_mode) and self.html:
@@ -139,14 +143,62 @@ class StaticFiles:
                     url = URL(scope=scope)
                     url = url.replace(path=url.path + "/")
                     return RedirectResponse(url=url)
+                if self.consistent_file:
+                    return await self.consistent_file_response(full_path, scope)
                 return self.file_response(full_path, stat_result, scope)
 
         if self.html:
             # Check for '404.html' if we're in HTML mode.
             full_path, stat_result = await anyio.to_thread.run_sync(self.lookup_path, "404.html")
             if stat_result and stat.S_ISREG(stat_result.st_mode):
+                if self.consistent_file:
+                    return await self.consistent_file_response(full_path, scope, status_code=404)
                 return FileResponse(full_path, stat_result=stat_result, status_code=404)
         raise HTTPException(status_code=404)
+
+    async def consistent_file_response(
+        self,
+        full_path: PathLike,
+        scope: Scope,
+        status_code: int = 200,
+    ) -> Response:
+        """
+        Build the response for one file when `consistent_file=True`.
+
+        The file version is selected (opened and fstat-ed on the open
+        descriptor) before the conditional headers are evaluated, so
+        `If-None-Match` / `If-Modified-Since` and all entity headers refer to
+        the exact version this request will stream. The pinned handle is handed
+        to the returned `FileResponse`, which uses it for the whole response
+        and closes it when the response finishes, fails or is cancelled.
+
+        A file that disappears (or stops being a regular file) before selection
+        yields a 404, matching the rest of `StaticFiles` routing.
+        """
+        request_headers = Headers(scope=scope)
+        response = FileResponse(
+            full_path,
+            status_code=status_code,
+            consistent_file=True,
+        )
+
+        try:
+            selection = await response._select_version()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=404) from exc
+
+        if status_code == 200 and self.is_not_modified(selection.headers, request_headers):
+            await selection.aclose()
+            return NotModifiedResponse(selection.headers)
+
+        # Make the selected version's headers the response's own header set so
+        # that anything inspecting the returned response sees exactly the
+        # version and headers that will be sent.
+        response.raw_headers = selection.raw_headers
+        response._headers = selection.headers
+        # Transfer ownership of the pinned selection to the FileResponse call.
+        response._pinned_selection = selection
+        return response
 
     def lookup_path(self, path: str) -> tuple[str, os.stat_result | None]:
         for directory in self.all_directories:
