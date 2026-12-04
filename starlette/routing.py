@@ -217,12 +217,21 @@ class Route(BaseRoute):
         name: str | None = None,
         include_in_schema: bool = True,
         middleware: Sequence[Middleware] | None = None,
+        cors_origins: Sequence[str] = (),
     ) -> None:
         assert path.startswith("/"), "Routed paths must start with '/'"
+        if "*" in cors_origins:
+            raise ValueError(
+                "Wildcard origins are not supported in 'cors_origins'; list the allowed origins explicitly."
+            )
         self.path = path
         self.endpoint = endpoint
         self.name = get_name(endpoint) if name is None else name
         self.include_in_schema = include_in_schema
+        # Fixed at construction time and compared against the request's
+        # `Origin` header using exact string equality. An empty tuple means
+        # that no origin is authorized for this route.
+        self.cors_origins = tuple(cors_origins)
 
         endpoint_handler = endpoint
         while isinstance(endpoint_handler, functools.partial):
@@ -661,6 +670,31 @@ class Router:
             except NoMatchFound:
                 pass
         raise NoMatchFound(name, path_params)
+
+    def match_http_route(self, scope: Scope) -> Route | None:
+        """
+        Resolve the final HTTP `Route` that would handle `scope`, following
+        the same dispatch order that `Router.app` uses, including `Host` and
+        `Mount` nesting. Returns `None` for partial matches (405), missing
+        routes (404), slash-redirect cases, and mounted applications that are
+        not another `Router`. The passed scope is not modified.
+        """
+        for route in self.routes:
+            match, child_scope = route.matches(scope)
+            if match != Match.FULL:
+                continue
+            if isinstance(route, Route):
+                return route
+            if isinstance(route, (Mount, Host)):  # pragma: no branch
+                inner = route._base_app if isinstance(route, Mount) else route.app
+                if isinstance(inner, Router):
+                    nested_scope = dict(scope)
+                    nested_scope.update(child_scope)
+                    return inner.match_http_route(nested_scope)
+                # A mounted application that is not another Starlette/Router
+                # cannot be inspected for a final HTTP route.
+                return None
+        return None
 
     async def startup(self) -> None:
         """

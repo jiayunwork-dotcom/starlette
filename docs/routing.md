@@ -101,6 +101,20 @@ Route('/users/{user_id:int}', user, methods=["GET", "POST"])
 
 By default function endpoints will only accept `GET` requests, unless specified.
 
+## Per-route CORS origins
+
+A route may declare the origins allowed to read it, for use with
+[`CORSMiddleware(route_origins=True)`](middleware.md#corsmiddleware-per-route-origins):
+
+```python
+Route('/reports', reports, cors_origins=['https://partner.example.org'])
+```
+
+`cors_origins` defaults to an empty list, which authorizes no origin. Origins
+are fixed at construction time and matched against the request's `Origin`
+header using exact string equality; the wildcard `"*"` is not accepted and
+raises `ValueError`.
+
 ## Submounting routes
 
 In large applications you might find that you want to break out parts of the

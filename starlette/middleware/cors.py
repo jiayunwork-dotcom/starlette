@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import PlainTextResponse, Response
+from starlette.routing import Router
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 ALL_METHODS = ("DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT")
@@ -23,6 +24,7 @@ class CORSMiddleware:
         allow_origin_regex: str | None = None,
         expose_headers: Sequence[str] = (),
         max_age: int = 600,
+        route_origins: bool = False,
     ) -> None:
         if "*" in allow_methods:
             allow_methods = ALL_METHODS
@@ -61,6 +63,19 @@ class CORSMiddleware:
         if allow_credentials:
             preflight_headers["Access-Control-Allow-Credentials"] = "true"
 
+        # In per-route origin mode, `allow_origins` and `allow_origin_regex`
+        # play no part; each `Route(cors_origins=...)` authorizes its own
+        # origins. The remaining CORS settings are still applied below.
+        route_preflight_headers = {}
+        if route_origins:
+            route_preflight_headers["Vary"] = "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+            route_preflight_headers["Access-Control-Allow-Methods"] = ", ".join(allow_methods)
+            route_preflight_headers["Access-Control-Max-Age"] = str(max_age)
+            if allow_headers and not allow_all_headers:
+                route_preflight_headers["Access-Control-Allow-Headers"] = ", ".join(allow_headers)
+            if allow_credentials:
+                route_preflight_headers["Access-Control-Allow-Credentials"] = "true"
+
         self.app = app
         self.allow_origins = allow_origins
         self.allow_methods = allow_methods
@@ -71,6 +86,10 @@ class CORSMiddleware:
         self.allow_origin_regex = compiled_allow_origin_regex
         self.simple_headers = simple_headers
         self.preflight_headers = preflight_headers
+        self.route_origins = route_origins
+        self.route_preflight_headers = route_preflight_headers
+        self.allow_credentials = allow_credentials
+        self.expose_headers = expose_headers
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":  # pragma: no cover
@@ -85,12 +104,29 @@ class CORSMiddleware:
             await self.app(scope, receive, send)
             return
 
+        if self.route_origins:
+            if method == "OPTIONS" and "access-control-request-method" in headers:
+                response = self.route_preflight_response(scope=scope, request_headers=headers)
+                await response(scope, receive, send)
+                return
+
+            await self.route_simple_response(scope, receive, send, request_headers=headers)
+            return
+
         if method == "OPTIONS" and "access-control-request-method" in headers:
             response = self.preflight_response(request_headers=headers)
             await response(scope, receive, send)
             return
 
         await self.simple_response(scope, receive, send, request_headers=headers)
+
+    def _resolve_router(self, scope: Scope) -> Router | None:
+        # The middleware may wrap a `Starlette` application, a bare `Router`,
+        # or sit inside the Starlette middleware stack, in which case the
+        # application is available through `scope["app"]`.
+        root = scope.get("app") or self.app
+        router = getattr(root, "router", root)
+        return router if isinstance(router, Router) else None
 
     def is_allowed_origin(self, origin: str) -> bool:
         if self.allow_all_origins:
@@ -139,8 +175,64 @@ class CORSMiddleware:
 
         return PlainTextResponse("OK", status_code=200, headers=headers)
 
+    def route_preflight_response(self, scope: Scope, request_headers: Headers) -> Response:
+        requested_origin = request_headers["origin"]
+        requested_method = request_headers["access-control-request-method"]
+        requested_headers = request_headers.get("access-control-request-headers")
+
+        headers = dict(self.route_preflight_headers)
+        failures = []
+
+        # Resolve the route using the method declared in the preflight headers,
+        # following the real dispatch order through Host and Mount. This does
+        # not read the request body and never runs an endpoint or mounted app.
+        router = self._resolve_router(scope)
+        route = None
+        if router is not None:
+            preflight_scope = dict(scope)
+            preflight_scope["method"] = requested_method
+            route = router.match_http_route(preflight_scope)
+
+        if route is None or requested_origin not in route.cors_origins:
+            # No authorizing route: 404s, 405s, slash redirects, mounted
+            # non-Starlette/Router apps and disallowed origins all land here.
+            failures.append("origin")
+
+        if requested_method not in self.allow_methods:
+            failures.append("method")
+
+        # If we allow all headers, then we have to mirror back any requested
+        # headers in the response.
+        if self.allow_all_headers and requested_headers is not None:
+            headers["Access-Control-Allow-Headers"] = requested_headers
+        elif requested_headers is not None:
+            for header in [h.lower() for h in requested_headers.split(",")]:
+                if header.strip() not in self.allow_headers:
+                    failures.append("headers")
+                    break
+
+        if failures:
+            # A failed preflight never carries an allow-origin header, no
+            # matter which individual check failed.
+            failure_text = "Disallowed CORS " + ", ".join(failures)
+            return PlainTextResponse(failure_text, status_code=400, headers=headers)
+
+        headers["Access-Control-Allow-Origin"] = requested_origin
+        return PlainTextResponse("OK", status_code=200, headers=headers)
+
     async def simple_response(self, scope: Scope, receive: Receive, send: Send, request_headers: Headers) -> None:
         send = functools.partial(self.send, send=send, request_headers=request_headers)
+        await self.app(scope, receive, send)
+
+    async def route_simple_response(self, scope: Scope, receive: Receive, send: Send, request_headers: Headers) -> None:
+        # Resolve the selected route once, before dispatching. A request that
+        # is already in flight keeps this decision even if the router's route
+        # order changes while its endpoint is awaiting.
+        origin = request_headers["origin"]
+        router = self._resolve_router(scope)
+        route = router.match_http_route(scope) if router is not None else None
+        authorized = route is not None and origin in route.cors_origins and scope["method"] in self.allow_methods
+        send = functools.partial(self.route_send, send=send, origin=origin, authorized=authorized)
         await self.app(scope, receive, send)
 
     async def send(self, message: Message, send: Send, request_headers: Headers) -> None:
@@ -163,6 +255,28 @@ class CORSMiddleware:
         # the Origin header in the response.
         elif not self.allow_all_origins and self.is_allowed_origin(origin=origin):
             self.allow_explicit_origin(headers, origin)
+
+        await send(message)
+
+    async def route_send(self, message: Message, send: Send, origin: str, authorized: bool) -> None:
+        if message["type"] != "http.response.start":
+            await send(message)
+            return
+
+        message.setdefault("headers", [])
+        headers = MutableHeaders(scope=message)
+
+        # The authorization decision belongs to the resolved route. Remove any
+        # allow-origin value, including one set by the endpoint, and only add
+        # the request's origin back when the selected route accepts it.
+        del headers["Access-Control-Allow-Origin"]
+        headers.add_vary_header("Origin")
+        if self.allow_credentials:
+            headers["Access-Control-Allow-Credentials"] = "true"
+        if self.expose_headers:
+            headers["Access-Control-Expose-Headers"] = ", ".join(self.expose_headers)
+        if authorized:
+            headers["Access-Control-Allow-Origin"] = origin
 
         await send(message)
 
